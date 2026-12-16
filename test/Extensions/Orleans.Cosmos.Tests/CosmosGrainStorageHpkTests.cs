@@ -76,6 +76,28 @@ public class CosmosGrainStorageHpkTests
     }
 
     [Fact]
+    public async Task ResolveDocumentKey_PassesThroughNullSinglePartitionKeyValue()
+    {
+        var storage = CreateStorage(1, new ExistingDocumentIdProvider(partitionKey: null));
+
+        var key = await storage.ResolveDocumentKey("grain-type", TestGrainId);
+
+        Assert.Equal([null], key.PartitionKeyValues);
+        Assert.Equal(new PartitionKey((string?)null), key.PartitionKey);
+    }
+
+    [Fact]
+    public async Task ResolveDocumentKey_RejectsNullHierarchicalPartitionKeyValue()
+    {
+        var storage = CreateStorage(2, new HierarchicalDocumentIdProvider("tenant", null!));
+
+        var exception = await Assert.ThrowsAsync<OrleansConfigurationException>(
+            async () => await storage.ResolveDocumentKey("grain-type", TestGrainId));
+
+        Assert.Contains("null hierarchical partition-key value", exception.Message);
+    }
+
+    [Fact]
     public async Task CreateEntity_PopulatesEveryHierarchicalPartitionKeyProperty()
     {
         var storage = CreateStorage(3, new HierarchicalDocumentIdProvider("tenant", "grain-type", "region"));
@@ -187,10 +209,10 @@ public class CosmosGrainStorageHpkTests
             activatorProvider: null!);
     }
 
-    private sealed class ExistingDocumentIdProvider : IDocumentIdProvider
+    private sealed class ExistingDocumentIdProvider(string? partitionKey = "partition-key") : IDocumentIdProvider
     {
         public ValueTask<(string DocumentId, string PartitionKey)> GetDocumentIdentifiers(string grainType, GrainId grainId) =>
-            new(("document-id", "partition-key"));
+            new(("document-id", partitionKey!));
     }
 
     private sealed class HierarchicalDocumentIdProvider(params string[] partitionKeyValues) : IDocumentIdProvider
