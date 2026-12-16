@@ -38,7 +38,7 @@ Register the provider and select the matching depth:
 
 :::code language="csharp" source="../../snippets/compiled/Grains/PersistenceSnippets.cs" id="configure_cosmos_hpk_storage":::
 
-At startup, Orleans reads the container definition and compares its partition-key paths with the provider configuration. Except for the default provider's legacy `/GrainType` compatibility, startup fails if the mode, path count, path names, or ordering differ. This check also runs when resource creation is disabled. A provider that returns the wrong number of values fails with an <xref:Orleans.Runtime.OrleansConfigurationException> before the grain operation reaches Cosmos DB.
+When hierarchical partition keys are configured, Orleans reads the container definition at startup and compares its partition-key paths with the provider configuration. Startup fails if the path count, path names, or ordering differ. This check also runs when resource creation is disabled. A provider that returns the wrong number of values, or a `null` value, fails with an <xref:Orleans.Runtime.OrleansConfigurationException> before the grain operation reaches Cosmos DB. Single-string partitioning performs no container validation at startup.
 
 Cosmos DB cannot change an existing container's partition-key definition in place. Moving from single-string partitioning to HPK requires a new container and a data copy or [container copy job](https://learn.microsoft.com/azure/cosmos-db/hierarchical-partition-keys-faq#can-i-add-hierarchical-partition-keys-to-existing-containers). Orleans does not migrate the data automatically. All silos using the same provider name must agree on the database, container, partition-key configuration, and provider implementation.
 

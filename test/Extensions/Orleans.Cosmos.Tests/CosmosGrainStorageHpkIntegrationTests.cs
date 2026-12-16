@@ -224,6 +224,71 @@ public class CosmosGrainStorageHpkIntegrationTests
         }
     }
 
+    /// <summary>
+    /// Single-string partitioning never validated the container's partition-key path, so a container partitioned on a
+    /// path other than <see cref="CosmosGrainStorageOptions.PartitionKeyPath"/> keeps working when the provider's values match it.
+    /// </summary>
+    [Theory, TestCategory("Functional")]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SinglePartitionKeyMode_AcceptsExistingContainerWithDifferentPath(bool resourceCreationEnabled)
+    {
+        var databaseName = $"OrleansSingleKeyIdPath{Guid.NewGuid():N}";
+        const string containerName = "GrainState";
+        var clusterOptions = Options.Create(new ClusterOptions { ClusterId = "cluster", ServiceId = "service" });
+        var options = CreateOptions(databaseName, containerName, 1, deleteStateOnClear: false);
+        var client = await options.CreateClient(_services);
+
+        try
+        {
+            await CreateContainer(client, databaseName, containerName, ["/id"]);
+            options.IsResourceCreationEnabled = resourceCreationEnabled;
+            var storage = await StartStorage(
+                options,
+                clusterOptions,
+                new DocumentIdPartitionedProvider(new DefaultDocumentIdProvider(clusterOptions)));
+
+            var grainId = GrainId.Create("test-grain", Guid.NewGuid().ToString("N"));
+            var state = new GrainState<TestState> { State = new TestState { Value = 8 } };
+            await storage.WriteStateAsync("grain-type", grainId, state);
+            var readState = new GrainState<TestState> { State = new TestState() };
+            await storage.ReadStateAsync("grain-type", grainId, readState);
+
+            Assert.True(readState.RecordExists);
+            Assert.Equal(8, readState.State.Value);
+        }
+        finally
+        {
+            await DeleteDatabase(client, databaseName);
+            client.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Single-string partitioning does not read the container at startup when resource creation is disabled.
+    /// </summary>
+    [Fact, TestCategory("Functional")]
+    public async Task SinglePartitionKeyMode_StartsWithoutContainerWhenResourceCreationDisabled()
+    {
+        var databaseName = $"OrleansSingleKeyMissing{Guid.NewGuid():N}";
+        var clusterOptions = Options.Create(new ClusterOptions { ClusterId = "cluster", ServiceId = "service" });
+        var options = CreateOptions(databaseName, "GrainState", 1, deleteStateOnClear: false);
+        options.IsResourceCreationEnabled = false;
+        var client = await options.CreateClient(_services);
+
+        try
+        {
+            var storage = await StartStorage(options, clusterOptions, new DefaultDocumentIdProvider(clusterOptions));
+
+            Assert.NotNull(storage);
+        }
+        finally
+        {
+            await DeleteDatabase(client, databaseName);
+            client.Dispose();
+        }
+    }
+
     [Theory, TestCategory("Functional")]
     [MemberData(nameof(MismatchedContainerDefinitions))]
     public async Task Startup_RejectsMismatchedContainerPartitionKeyDefinition(
@@ -288,7 +353,6 @@ public class CosmosGrainStorageHpkIntegrationTests
     public static TheoryData<int, string[], bool> MismatchedContainerDefinitions => new()
     {
         { 2, ["/PartitionKey"], true },
-        { 1, ["/PartitionKey", "/PartitionKey2"], true },
         { 2, ["/PartitionKey", "/PartitionKey2", "/PartitionKey3"], true },
         { 2, ["/PartitionKey2", "/PartitionKey"], true },
         { 2, ["/PartitionKey", "/Different"], true },
@@ -402,6 +466,15 @@ public class CosmosGrainStorageHpkIntegrationTests
     {
         public ValueTask<(string DocumentId, string PartitionKey)> GetDocumentIdentifiers(string grainType, GrainId grainId) =>
             new((defaultProvider.GetId(grainType, grainId), "custom-partition"));
+    }
+
+    private sealed class DocumentIdPartitionedProvider(DefaultDocumentIdProvider defaultProvider) : IDocumentIdProvider
+    {
+        public ValueTask<(string DocumentId, string PartitionKey)> GetDocumentIdentifiers(string grainType, GrainId grainId)
+        {
+            var id = defaultProvider.GetId(grainType, grainId);
+            return new((id, id));
+        }
     }
 
 #pragma warning disable CS0618 // Type or member is obsolete

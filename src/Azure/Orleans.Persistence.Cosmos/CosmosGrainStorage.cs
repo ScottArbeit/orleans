@@ -81,7 +81,7 @@ public sealed partial class CosmosGrainStorage : IGrainStorage, ILifecyclePartic
         var id = documentKey.DocumentId;
         cancellationToken.ThrowIfCancellationRequested();
 
-        LogTraceReadingState(grainType, id, grainId, _options.ContainerName, documentKey.PartitionKey.ToString());
+        LogTraceReadingState(grainType, id, grainId, _options.ContainerName, FormatPartitionKey(documentKey));
 
         try
         {
@@ -141,7 +141,7 @@ public sealed partial class CosmosGrainStorage : IGrainStorage, ILifecyclePartic
         var id = documentKey.DocumentId;
         cancellationToken.ThrowIfCancellationRequested();
 
-        LogTraceWritingState(grainType, id, grainId, grainState.ETag, _options.ContainerName, documentKey.PartitionKey.ToString());
+        LogTraceWritingState(grainType, id, grainId, grainState.ETag, _options.ContainerName, FormatPartitionKey(documentKey));
 
         ItemResponse<GrainStateEntity<T>>? response = null;
 
@@ -212,7 +212,7 @@ public sealed partial class CosmosGrainStorage : IGrainStorage, ILifecyclePartic
         var id = documentKey.DocumentId;
         cancellationToken.ThrowIfCancellationRequested();
 
-        LogTraceClearingState(grainType, id, grainId, grainState.ETag, _options.DeleteStateOnClear, _options.ContainerName, documentKey.PartitionKey.ToString());
+        LogTraceClearingState(grainType, id, grainId, grainState.ETag, _options.DeleteStateOnClear, _options.ContainerName, FormatPartitionKey(documentKey));
 
         var pk = documentKey.PartitionKey;
         var requestOptions = new ItemRequestOptions { IfMatchEtag = grainState.ETag };
@@ -300,7 +300,7 @@ public sealed partial class CosmosGrainStorage : IGrainStorage, ILifecyclePartic
         {
             LogDebugInit(_name, _serviceId, _options.ContainerName, _options.DeleteStateOnClear);
 
-            if (_partitionKeyPaths.Length > 1 && _documentIdProvider is DefaultDocumentIdProvider)
+            if (IsHierarchical && _documentIdProvider is DefaultDocumentIdProvider)
             {
                 throw new OrleansConfigurationException(
                     $"Azure Cosmos DB grain storage provider '{_name}' is configured for {_partitionKeyPaths.Length}-level hierarchical partition keys, but the default or legacy document identifier provider supplies only one partition-key value. Configure an HPK-aware {nameof(IDocumentIdProvider)}.");
@@ -308,28 +308,22 @@ public sealed partial class CosmosGrainStorage : IGrainStorage, ILifecyclePartic
 
             await InitializeCosmosClient().ConfigureAwait(false);
             _container = _client.GetContainer(_options.DatabaseName, _options.ContainerName);
-            var containerValidated = false;
 
-            if (_options.IsResourceCreationEnabled)
+            if (IsHierarchical)
             {
+                await InitializeHierarchicalContainer(ct).ConfigureAwait(false);
+            }
+            else if (_options.IsResourceCreationEnabled)
+            {
+                // Single-level partitioning keeps the startup contract that predates hierarchical partition keys:
+                // the container is only touched when resource creation is enabled, and its partition-key path is
+                // not validated against the configured one. Existing deployments must start exactly as before.
                 if (_options.CleanResourcesOnInitialization)
                 {
                     await TryDeleteDatabase().ConfigureAwait(false);
                 }
-                else
-                {
-                    containerValidated = await ValidateContainerPartitionKeyDefinitionIfExists(ct).ConfigureAwait(false);
-                }
 
-                if (!containerValidated)
-                {
-                    await TryCreateResources().ConfigureAwait(false);
-                }
-            }
-
-            if (!containerValidated)
-            {
-                await ValidateContainerPartitionKeyDefinition(ct).ConfigureAwait(false);
+                await TryCreateResources().ConfigureAwait(false);
             }
 
             stopWatch.Stop();
@@ -388,6 +382,14 @@ public sealed partial class CosmosGrainStorage : IGrainStorage, ILifecyclePartic
         {
             var containerResponse = await db.CreateContainerIfNotExistsAsync(stateContainer, _options.ContainerThroughputProperties);
 
+            if (!IsHierarchical &&
+                (containerResponse.StatusCode == HttpStatusCode.OK || containerResponse.StatusCode == HttpStatusCode.Created) &&
+                containerResponse.Resource.PartitionKeyPath == GRAINTYPE_PARTITION_KEY_PATH &&
+                (_documentIdProvider is not DefaultDocumentIdProvider defaultProvider || defaultProvider.HasCustomPartitionKeyProvider))
+            {
+                throw new OrleansConfigurationException("Custom document id or partition key providers are not compatible with partition key path set to /GrainType");
+            }
+
             if (retry == maxRetries || dbResponse.StatusCode != HttpStatusCode.Created || containerResponse.StatusCode == HttpStatusCode.Created)
             {
                 break;  // Apparently some throttling logic returns HttpStatusCode.OK (not 429) when the collection wasn't created in a new DB.
@@ -396,24 +398,44 @@ public sealed partial class CosmosGrainStorage : IGrainStorage, ILifecyclePartic
         }
     }
 
+    /// <summary>
+    /// Creates the container if needed and verifies that its partition-key paths match the configured hierarchy.
+    /// </summary>
+    /// <remarks>
+    /// A hierarchical write against a container with a different partition-key definition fails on every operation,
+    /// so the mismatch is reported once at startup instead. Validation reads the existing container before creation
+    /// because <c>CreateContainerIfNotExistsAsync</c> succeeds for an existing container whatever its definition.
+    /// </remarks>
+    private async Task InitializeHierarchicalContainer(CancellationToken cancellationToken)
+    {
+        var containerValidated = false;
+        if (_options.IsResourceCreationEnabled)
+        {
+            if (_options.CleanResourcesOnInitialization)
+            {
+                await TryDeleteDatabase().ConfigureAwait(false);
+            }
+            else
+            {
+                containerValidated = await ValidateContainerPartitionKeyDefinitionIfExists(cancellationToken).ConfigureAwait(false);
+            }
+
+            if (!containerValidated)
+            {
+                await TryCreateResources().ConfigureAwait(false);
+            }
+        }
+
+        if (!containerValidated)
+        {
+            await ValidateContainerPartitionKeyDefinition(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
     private async Task ValidateContainerPartitionKeyDefinition(CancellationToken cancellationToken)
     {
         var response = await _container.ReadContainerAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
-        var containerPaths = response.Resource.PartitionKeyPaths;
-        var usesSingleGrainTypePartitioning = _partitionKeyPaths.Length == 1 && containerPaths is [GRAINTYPE_PARTITION_KEY_PATH];
-
-        if (usesSingleGrainTypePartitioning &&
-            (_documentIdProvider is not DefaultDocumentIdProvider defaultProvider || defaultProvider.HasCustomPartitionKeyProvider))
-        {
-            throw new OrleansConfigurationException("Custom document id or partition key providers are not compatible with partition key path set to /GrainType");
-        }
-
-        var usesLegacyDefaultPartitioning = usesSingleGrainTypePartitioning &&
-            string.Equals(_partitionKeyPaths[0], CosmosGrainStorageOptions.DEFAULT_PARTITION_KEY_PATH, StringComparison.Ordinal);
-        if (!usesLegacyDefaultPartitioning)
-        {
-            ValidateContainerPartitionKeyPaths(_partitionKeyPaths, containerPaths, _name, _options.ContainerName);
-        }
+        ValidateContainerPartitionKeyPaths(_partitionKeyPaths, response.Resource.PartitionKeyPaths, _name, _options.ContainerName);
     }
 
     /// <summary>
@@ -462,17 +484,36 @@ public sealed partial class CosmosGrainStorage : IGrainStorage, ILifecyclePartic
                 $"The {nameof(IDocumentIdProvider)} for Azure Cosmos DB grain storage provider '{_name}' returned {actualCount} partition-key value(s) for grain '{grainId}', but {PartitionKeyLevelCountDescription(_partitionKeyPaths.Length)} requires {_partitionKeyPaths.Length}.");
         }
 
+        if (!IsHierarchical)
+        {
+            // A null single-level value is a valid Cosmos DB partition key, and providers could return one before
+            // hierarchical partition keys existed, so it is passed through unchanged.
+            return new(documentKey.DocumentId, partitionKeyValues, new PartitionKey(partitionKeyValues[0]));
+        }
+
         if (partitionKeyValues.Any(static value => value is null))
         {
             throw new OrleansConfigurationException(
-                $"The {nameof(IDocumentIdProvider)} for Azure Cosmos DB grain storage provider '{_name}' returned a null partition-key value for grain '{grainId}'. Partition-key values must be non-null strings.");
+                $"The {nameof(IDocumentIdProvider)} for Azure Cosmos DB grain storage provider '{_name}' returned a null hierarchical partition-key value for grain '{grainId}'. Hierarchical partition-key values must be non-null strings.");
         }
 
-        var partitionKey = partitionKeyValues.Length == 1
-            ? new PartitionKey(partitionKeyValues[0])
-            : BuildHierarchicalPartitionKey(partitionKeyValues);
-        return new(documentKey.DocumentId, partitionKeyValues, partitionKey);
+        return new(documentKey.DocumentId, partitionKeyValues, BuildHierarchicalPartitionKey(partitionKeyValues));
     }
+
+    /// <summary>
+    /// Gets a value indicating whether this provider uses hierarchical (multi-level) partition keys.
+    /// Single-level providers keep the behavior that predates hierarchical partition key support.
+    /// </summary>
+    private bool IsHierarchical => _partitionKeyPaths.Length > 1;
+
+    /// <summary>
+    /// Formats a partition key for trace logging. Single-level keys are logged as the raw value, as before
+    /// hierarchical partition keys existed; hierarchical keys use the Cosmos DB JSON form.
+    /// </summary>
+    private static string FormatPartitionKey(ResolvedDocumentKey documentKey) =>
+        documentKey.PartitionKeyValues.Length == 1
+            ? documentKey.PartitionKeyValues[0]
+            : documentKey.PartitionKey.ToString();
 
     private static PartitionKey BuildHierarchicalPartitionKey(IEnumerable<string> partitionKeyValues)
     {

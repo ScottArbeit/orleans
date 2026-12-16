@@ -77,7 +77,7 @@ siloBuilder.AddCosmosGrainStorage<TenantDocumentIdProvider>(
 
 Two levels use `/PartitionKey` and `/PartitionKey2`. Three levels also use `/PartitionKey3`. The values returned by `GetDocumentKey` must follow that order.
 
-During startup, Orleans verifies that the actual container has the configured path count, names, and order. The check runs even when resource creation is disabled. Cosmos DB cannot convert an existing single-key container to HPK in place. Create a new container and copy the data when migrating; Orleans does not perform that migration.
+With hierarchical partition keys configured, Orleans verifies during startup that the actual container has the configured path count, names, and order. The check runs even when resource creation is disabled. Single-string partitioning, the default, performs no such check. Cosmos DB cannot convert an existing single-key container to HPK in place. Create a new container and copy the data when migrating; Orleans does not perform that migration.
 
 ## Example - Using Grain Storage in a Grain
 ```csharp
