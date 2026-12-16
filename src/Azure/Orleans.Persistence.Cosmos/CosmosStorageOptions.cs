@@ -13,7 +13,7 @@ public class CosmosGrainStorageOptions : CosmosOptions
     /// The default silo lifecycle stage at which the storage provider is initialized.
     /// </summary>
     public const int DEFAULT_INIT_STAGE = ServiceLifecycleStage.ApplicationServices;
-    private const string DEFAULT_PARTITION_KEY_PATH = "/PartitionKey";
+    internal const string DEFAULT_PARTITION_KEY_PATH = "/PartitionKey";
 
     /// <summary>
     /// Stage of silo lifecycle where storage should be initialized. Storage must be initialized prior to use.
@@ -33,9 +33,18 @@ public class CosmosGrainStorageOptions : CosmosOptions
     public List<string> StateFieldsToIndex { get; set; } = new();
 
     /// <summary>
-    /// Gets or sets the partition key path for the Cosmos DB container.
+    /// Gets or sets the partition-key path used when <see cref="PartitionKeyLevelCount"/> is <c>1</c>.
     /// </summary>
     public string PartitionKeyPath { get; set; } = DEFAULT_PARTITION_KEY_PATH;
+
+    /// <summary>
+    /// Gets or sets the number of partition-key levels. The supported values are <c>1</c>, <c>2</c>, and <c>3</c>.
+    /// The default is <c>1</c>.
+    /// </summary>
+    /// <remarks>
+    /// Values greater than <c>1</c> use <c>/PartitionKey</c>, <c>/PartitionKey2</c>, and <c>/PartitionKey3</c>, in order.
+    /// </remarks>
+    public int PartitionKeyLevelCount { get; set; } = 1;
 
     /// <summary>
     /// Initializes a new <see cref="CosmosGrainStorageOptions"/> instance.
